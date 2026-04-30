@@ -1,379 +1,336 @@
-## BMCacheSystem
+# BMCacheSystem
 
-高性能 C++ 缓存库，支持 LRU、LRU-K、LFU、ARC 及分片。
+高性能 **C++11** 缓存组件库（头文件为主 + 少量 `src` 入口）：实现 **LRU**、**LRU-K**、**LFU（含老化）**、**ARC**，以及基于 **`ShardedCache` 模板**的分片封装（HashLRU / HashLRU-K / HashLFU / HashARC）。  
+本仓库提供两个**独立可执行文件**：功能/回归测试 `BMCacheSystem`、策略对比压测 `PerformanceTest`。
 
-**快速运行：**
+---
+
+## 目录
+
+| 章节                                           | 内容                                   |
+| ---------------------------------------------- | -------------------------------------- |
+| [1. 快速开始](#1-快速开始)                     | 构建、默认目标、运行方式               |
+| [2. 程序入口与职责](#2-程序入口与职责)         | `main.cpp` / `test_performance.cpp`    |
+| [3. 架构与调用关系](#3-架构与调用关系)         | 抽象接口、策略、分片、组件图           |
+| [4. 运行时序](#4-运行时序)                     | 功能测试与压测执行顺序                 |
+| [5. LRU 实现要点](#5-lru-实现要点)             | 链表、`shared_ptr` / `weak_ptr`        |
+| [6. ARC 原理与代码映射](#6-arc-原理与代码映射) | T1/B1/T2/B2、`p`、与 `ArcCache.h` 一致 |
+| [7. 其他策略概要](#7-其他策略概要)             | LRU-K、LFU、分片                       |
+| [8. 性能测试套件](#8-性能测试套件)             | 场景参数、输出含义、并发说明           |
+| [9. 典型结果与结论](#9-典型结果与结论)         | 定性解读（示例，非固定基准）           |
+| [10. 仓库结构](#10-仓库结构)                   | 目录与关键文件                         |
+
+---
+
+## 1. 快速开始
 
 ```bash
-cd BMCacheSystem && mkdir -p build && cd build
-cmake .. && make
-./BMCacheSystem          # 功能测试
-./PerformanceTest         # 性能测试（多种子）
-./PerformanceTest --quick # 性能测试（快速）
+cd BMCacheSystem
+mkdir -p build && cd build
+cmake ..
+cmake --build .
+
+# 功能/单文件回归：8 组用例（LRU / LRU-K / 分片 / LFU / ARC 等）
+./BMCacheSystem
+
+# 策略命中率对比（默认：3 个随机种子聚合平均）
+./PerformanceTest
+
+# 单种子快速跑（省去多种子聚合，便于开发时迭代）
+./PerformanceTest --quick
 ```
+
+**说明（与 `CMakeLists.txt` 一致）**：
+
+- **C++ 标准**：C++11（`CMAKE_CXX_STANDARD 11`）。
+- **默认构建类型**：若未指定，则为 **Debug**（`-g -O0`）；**Release** 使用 `-O3`。
+- **可执行文件名**：`BMCacheSystem`、`PerformanceTest`（Windows 下为 `.exe`）。
+- **线程**：两目标均 `target_link_libraries(... Threads::Threads)`，因策略与压测中使用了 `std::thread`。
 
 ---
 
-### Lru Cache
+## 2. 程序入口与职责
 
-```
-Map Iterator (it)
-    |
-    |-- first  (Key)
-    |
-    +-- second (NodePtr) ----> [ Node 结构体 ]
-                                 |-- key
-                                 |-- value  <----这就是 it->second->value
-                                 |-- next
-                                 |-- prev
-```
+| 入口     | 源文件                     | CMake 目标        | 作用                                                                                                                                                                            |
+| -------- | -------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 功能测试 | `src/main.cpp`             | `BMCacheSystem`   | 顺序调用 `test_lru_basic`、`test_lru_k`、`test_sharded_*`、`test_lfu`、`test_arc`、`test_sharded_arc` 等；使用 `assert` 校验行为，成功则打印 `[PASS]` 与汇总行。                |
+| 性能对比 | `src/test_performance.cpp` | `PerformanceTest` | 构造 **LRU / LRU-K / LFU / ARC** 四种策略实例，在同一组操作序列上统计 **命中次数与 GET 次数**，打印命中率、未命中率与 wall-clock 耗时；可选 **多种子聚合**或 `--quick` 单种子。 |
 
-为什么需要 shared_ptr？
+**命名空间**：实现均位于 `BMCacheSystem`（性能程序中 `using namespace BMCacheSystem;`）。
 
-NodePtr 使用 shared_ptr 代表 “强引用” (Ownership)。
-只要有一个 shared_ptr 指向一个对象，这个对象就不会被回收。
-Map 持有 shared_ptr，链表里的 next 也是 shared_ptr。这保证了只要节点还在 Map 里或者还在链表的前驱节点指向它，它就是活着的。
+**统一对外接口**：各具体缓存继承 `CachePolicy<Key, Value>`（`include/CachePolicy.h`），约定：
 
-为什么要引入 weak_ptr？
-
-为了解决“循环引用” (Circular Reference) 导致的内存泄漏。
-想象一下，如果 prev 和 next 都是 shared_ptr：
-节点 A 的 next 指向 B (A 抓着 B)。
-节点 B 的 prev 指向 A (B 抓着 A)。
-即使你把 Map 清空了，A 和 B 的引用计数永远由对方维持为 1。
-结果：这两个节点永远不会被析构，内存泄漏
-
-ARC (Adaptive Replacement Cache) 被公认为性能优于 LRU，甚至在很多场景下优于 LFU，因为它结合了两者的优点并能抵抗“扫描”操作带来的缓存污染。
-
-`KArcCache` 等采用了**组合模式**：将 ARC 拆分为“LRU 部分”和“LFU 部分”，通过动态调整这两部分的容量（Capacity）来实现自适应。这是一种工程上的近似实现，虽然逻辑上拆解得比较散，但核心思想是符合 ARC 原理的。
+- `void put(Key, Value)`
+- `bool get(Key, Value &)`（带回返回值的读取）
+- `Value get(Key)`（便捷封装，未命中时依赖 `Value` 默认构造语义）
+- `void purge()`
 
 ---
 
-### 第一部分：ARC 核心原理
+## 3. 架构与调用关系
 
-#### 1. 四个核心链表
-
-ARC 的核心在于它维护了 **4 个链表**（不仅仅是 2 个），并将它们分为两个维度：**Recency (最近)** 和 **Frequency (频繁)**。
-
-假设总缓存容量为 **$c$**。
-
-- **T1 (Recent Real)**:
-  - 存放**只被访问过 1 次**的热数据。
-  - 本质上这就是一个 LRU 列表。
-  - 数据在内存中（存 Value）。
-- **B1 (Recent Ghost)**:
-  - **幽灵列表 (Ghost List)**。存放**从 T1 淘汰出来的 Key**（不存 Value，只存元数据）。
-  - 如果数据命中 B1，说明“**最近访问过的数据又被访问了，且当初 T1 给的空间太小了**”。
-  - **对策**：增大 T1 的目标容量 $p$。
-- **T2 (Frequent Real)**:
-  - 存放**被访问过 2 次及以上**的热数据。
-  - 本质上这是一个 LFU/LRU-K 列表。
-  - 数据在内存中（存 Value）。
-- **B2 (Frequent Ghost)**:
-  - **幽灵列表**。存放**从 T2 淘汰出来的 Key**。
-  - 如果数据命中 B2，说明“**频繁访问的数据被淘汰了，LFU 空间太小了**”。
-  - **对策**：减小 T1 的目标容量 $p$（相当于增大 T2 的空间）。
-
-#### 2. 核心参数 $p$ (Partition)
-
-ARC 的关键在于参数 **$p$**。
-
-- $p$ 代表 **T1 的目标容量**。
-- $c - p$ 代表 **T2 的目标容量**。
-- $p$ 是动态变化的。系统根据 B1 和 B2 的命中情况，像推拉门一样左右移动 $p$。
-
-#### 3. 数据流转逻辑
-
-1.  **新数据到来**：放入 T1 头部（算作最近访问）。
-2.  **T1 再次被访问**：晋升到 T2（算作频繁访问）。
-3.  **T2 再次被访问**：移到 T2 头部（保持热度）。
-4.  **淘汰**：
-    - 如果 T1 太大（$> p$），淘汰 T1 尾部到 B1。
-    - 如果 T1 不大但总缓存满了，淘汰 T2 尾部到 B2。
-
----
-
-### 第二部分：结构图解 (Mermaid)
-
-这是 ARC 的逻辑结构图。可以清晰地看到 $p$ 指针如何划分 LRU (T1) 和 LFU (T2) 的领地，以及幽灵列表的作用。
-
-```mermaid
-graph TD
-    subgraph "L1 (Recency / 最近访问)"
-        T1[T1: 真实缓存<br>只访问1次的数据]
-        B1[B1: 幽灵名单<br>T1淘汰的历史Key]
-    end
-
-    subgraph "L2 (Frequency / 频繁访问)"
-        T2[T2: 真实缓存<br>访问>=2次的数据]
-        B2[B2: 幽灵名单<br>T2淘汰的历史Key]
-    end
-
-    NewData(新数据 Put) --> |首次访问| T1
-    T1 --> |再次被访问 Get/Put| T2
-    B1 --> |Ghost Hit| AdjustP_Inc[增大 p<br>扩充 T1 容量]
-    B2 --> |Ghost Hit| AdjustP_Dec[减小 p<br>扩充 T2 容量]
-
-    AdjustP_Inc --> MoveToT2[从磁盘加载<br>放入 T2]
-    AdjustP_Dec --> MoveToT2
-
-    style T1 fill:#e1f5fe,stroke:#01579b
-    style T2 fill:#fff3e0,stroke:#ff6f00
-    style B1 fill:#f5f5f5,stroke:#9e9e9e,stroke-dasharray: 5 5
-    style B2 fill:#f5f5f5,stroke:#9e9e9e,stroke-dasharray: 5 5
-```
-
-**代码的映射分析：**
-
-- 代码中的 `ArcLruPart` 对应图中的 **L1 (T1 + B1)**。
-- 代码中的 `ArcLfuPart` 对应图中的 **L2 (T2 + B2)**。
-- 代码中的 `transformThreshold` 通常 ARC 算法里固定为 1（即访问第2次就进 T2），但代码里做成了可配置，增强了灵活性。
-
----
-
-### 第三部分：代码实现构思 (Plan)
-
-#### 1. 文件结构
+### 3.1 逻辑分层
 
 ```text
-include/policy/
-└── ArcCache.h  # 包含所有逻辑，不再拆分 Part
+应用 / 测试入口 (main.cpp, test_performance.cpp)
+        │
+        ▼
+CachePolicy<Key, Value>  ──抽象接口──►  LruCache / LruKCache / LfuCache / ArcCache
+        │
+        ▼
+ShardedCache<Key, Value, PolicyType>   （可选装饰：哈希路由 + 多分片策略实例）
 ```
 
-#### 2. 数据结构设计
+- **策略层**：每种替换算法一个模板类，各自维护哈希表 + 链表或频次结构，并在实现内部使用 **`std::mutex`** 保护临界区（例如 `LruCache`、`ArcCache`）。
+- **分片层**：`ShardedCache`（`include/container/ShardedCache.h`）按 `std::hash<Key>{}(key) % num_shards_` 路由到某个分片；**每个分片一个策略对象**。构造函数将 **总容量** 按片数 **向上取整** 分给各片：`per_shard_capacity = (capacity + num_shards - 1) / num_shards`。额外模板参数透传给策略（如 LRU-K 的 `k`、历史容量；LFU 的老化阈值）。
 
-需要一个通用的 `Node`，以及 4 个 `std::list`。
+### 3.2 组件关系图
 
-```cpp
-// 伪代码构思
-template <typename Key, typename Value>
-class ArcCache : public CachePolicy<Key, Value> {
-    struct Node {
-        Key key;
-        Value value;
-        bool is_ghost; // 标记是否在幽灵表
-        // ...
-    };
+```mermaid
+flowchart TB
+    subgraph Entry["可执行入口"]
+        M[src/main.cpp\nBMCacheSystem]
+        P[src/test_performance.cpp\nPerformanceTest]
+    end
 
-    // 4个核心链表
-    std::list<NodePtr> t1_; // L1 真实
-    std::list<NodePtr> b1_; // L1 幽灵
-    std::list<NodePtr> t2_; // L2 真实
-    std::list<NodePtr> b2_; // L2 幽灵
+    subgraph Abstract["抽象"]
+        CP[CachePolicy K,V]
+    end
 
-    // 统一的哈希索引，指向上述任意链表中的节点
-    std::unordered_map<Key, NodePtr> map_;
+    subgraph Policies["替换策略"]
+        LRU[LruCache]
+        LRUK[LruKCache]
+        LFU[LfuCache]
+        ARC[ArcCache]
+    end
 
-    size_t c_; // 总容量
-    double p_; // 核心参数：T1 的目标容量 (0 ~ c)
-};
+    subgraph Shard["分片容器"]
+        SC[ShardedCache K,V,PolicyType]
+    end
+
+    M --> LRU
+    M --> LRUK
+    M --> LFU
+    M --> ARC
+    M --> SC
+    P --> LRU
+    P --> LRUK
+    P --> LFU
+    P --> ARC
+    P --> SC
+
+    LRU --> CP
+    LRUK --> CP
+    LFU --> CP
+    ARC --> CP
+    SC --> CP
 ```
 
-#### 3. 核心逻辑流程 (`put` / `get`)
+### 3.3 调用链（文字）
 
-实现时的伪代码逻辑，基于标准 ARC：
+**单次 `put` / `get`（无分片）**：调用方 → 具体策略 →（加锁）→ 更新哈希索引与链表/频次结构。
 
-**Get(key):**
-
-1.  如果在 **T1** 或 **T2**:
-    - 命中！
-    - 将节点移动到 **T2** 头部（MRU）。
-    - 返回 Value。
-2.  如果在 **B1** (Ghost Hit):
-    - **调整 P**: `p = min(c, p + max(1, |B2| / |B1|))`。
-    - **REPLACE()**: 执行淘汰（腾出空间）。
-    - 将 Key 对应的数据从 DB 加载，放入 **T2** 头部。
-3.  如果在 **B2** (Ghost Hit):
-    - **调整 P**: `p = max(0, p - max(1, |B1| / |B2|))`。
-    - **REPLACE()**: 执行淘汰。
-    - 将 Key 对应的数据从 DB 加载，放入 **T2** 头部。
-4.  如果都不在 (Cache Miss):
-    - **REPLACE()**。
-    - 放入 **T1** 头部。
-
-**REPLACE() 函数 (重中之重):**
-这个函数决定淘汰 T1 还是 T2 的末尾。
-
-- 如果 `|T1| >= p` (T1 太大了): 淘汰 T1 尾部 -> 移入 B1。
-- 否则: 淘汰 T2 尾部 -> 移入 B2。
+**经 `ShardedCache`**：`put/get` → `getShardIndex(key)` → `shards_[idx]->put/get` → 对应分片策略内部的锁与数据结构。
 
 ---
 
-### 第四部分：开始编写代码
+## 4. 运行时序
 
-由于 ARC 逻辑复杂，我们依然采用 **Header-Only** 模板类的形式，且为了代码清晰，我们将 `Node` 定义在类内部。
+### 4.1 `BMCacheSystem`（功能测试）
 
-**结构清晰、符合 C++11 标准、且逻辑严密的 ARC 实现**：
+```mermaid
+sequenceDiagram
+    participant Main as main()
+    participant T1 as test_lru_basic
+    participant T2 as test_lru_k
+    participant T3 as test_sharded_lru
+    participant T4 as test_sharded_lru_k
+    participant T5 as test_lfu
+    participant T6 as test_sharded_lfu
+    participant T7 as test_arc
+    participant T8 as test_sharded_arc
 
-1. 创建文件 `include/policy/ArcCache.h`。
+    Main->>T1: 顺序调用
+    T1-->>Main: assert / [PASS]
+    Main->>T2: ...
+    Main->>T3: ...
+    Main->>T4: ...
+    Main->>T5: ...
+    Main->>T6: ...
+    Main->>T7: ...
+    Main->>T8: ...
+    Main-->>Main: All ... passed
+```
 
-_(注：由于 ARC 算法需要同时操作 4 个链表和 1 个 Map，为了保证事务一致性，需要一把大锁。若想优化并发，外层套用 `ShardedCache` 即可变为 HashARC，这是最完美的组合。)_
+任一 `assert` 失败会中止进程并返回非零退出码（由运行环境决定）。
 
----
+### 4.2 `PerformanceTest`（压测）
 
-### 1. 宏观概念：L1 和 L2
+```mermaid
+sequenceDiagram
+    participant Main as main(argc, argv)
+    participant S1 as testHotDataAccess
+    participant S2 as testLoopPattern
+    participant S3 as testWorkloadShift
+    participant S4 as testShardedConcurrency
 
-- **L1 (Recency / 新客区)**：只来过一次的客人。
-- **L2 (Frequency / 常客区)**：来过至少两次的客人。
+    Main->>Main: 解析 --quick\n决定 multi_seed
+    Main->>S1: 场景1 + printResults
+    Main->>S2: 场景2 + printResults
+    Main->>S3: 场景3 + printResults
+    Main->>S4: 场景4 + printResults + 吞吐行
+```
 
----
-
-### 2. T2：常客区的“在座贵宾” (Real Frequent)
-
-**T2** 存放的是“常客区”里目前正坐在椅子上（占用内存）的客人。
-
-- **谁能进 T2？**
-  - 只有在 T1（新客区）坐过，并且**又来了第二次**的客人，才有资格升级进入 T2。
-  - 或者以前在 B1/B2（被赶走过的客人）名单里，这次又来了，也会直接进入 T2。
-- **T2 里的数据特征：**
-  - 它们是**高质量数据**。它们是真的被频繁需要的。
-  - 在 T2 内部，依然按照 **LRU** 规则排队。哪怕常客，如果你最近很久没说话，也会慢慢被挤到 T2 的门口（尾部），准备被赶走。
-
-> **T2**：这是真正的**热点数据**（至少访问了两次），目前正占用着内存空间。
-
----
-
-### 3. B2：常客区的“被逐名单” (Ghost Frequent)
-
-**B2** 存放的是曾经是 T2 的常客，但因为位置不够被赶出去（淘汰）了的客人名字。
-
-- **注意**：B2 **不存数据（Value）**，只存 Key（名字）。它不占用多少内存，只是一张名单。
-- **B2 的存在意义（核心中的核心）：**
-  - 它代表了算法的**“后悔药”**或者**“监测器”**。
-  - 如果一个请求来找数据，发现这个 Key 竟然在 **B2** 里？
-  - **“哎呀！这个客人以前是我们的常客（T2），但我因为空间不够把他赶走了，结果他现在又来了！我赶错人了！看来我的常客区（T2）空间太小了！”**
-
-- **命中 B2 后的动作**：
-  - 系统会感到“后悔”。
-  - 系统决定**扩大 T2 的地盘**（即减小参数 $p$）。
-  - 既然 T2 变大了，T1（新客区）就得变小。
-
-> **B2**：它是用来**监测 LFU 空间是否不足**的。如果频繁命中 B2，说明我们需要分配更多的内存给热点数据（T2），而不是给新数据（T1）。
+每个场景内部：对 **四种策略各自** 使用 **同一操作序列**（或场景4中四路分片并行执行），先 **预热 put**（代码中各场景有不同预热键范围），再按 `Op` 序列混合 `put`/`get`，累加 `hits` 与 `get_ops`（仅统计 `get` 请求上的命中）。
 
 ---
 
-### 4. T2 和 B2 的生命周期图解
+## 5. LRU 实现要点
 
-让我们看一个数据 `Key: "A"` 是如何在 T2 和 B2 之间流转的：
+`LruCache`（`include/policy/LruCache.h`）采用 **哈希表 + 双向链表**，并用 **哨兵节点** 简化边界。
 
-1.  **进阶**：
-    - 用户访问 "A"（第2次）。
-    - "A" 从 T1（新客）晋升到 **T2**（常客）。
-    - _状态：A 在内存中。_
+**`std::unordered_map<Key, NodePtr>`** 中 `NodePtr = std::shared_ptr<Node>`：`iterator->second` 指向链表节点，故存在「**Map 的 value 是 `shared_ptr<Node>`**」这一层间接（与文档中 “`it->second->value`” 的表述一致）。
 
-2.  **常驻**：
-    - 用户反复访问 "A"。
-    - "A" 一直在 **T2** 的头部活跃，很安全。
+**为何 `next` 用 `shared_ptr`、`prev` 用 `weak_ptr`？**
 
-3.  **被挤压**：
-    - 后来来了很多更热的数据（B, C, D...）。
-    - "A" 很久没被访问，慢慢滑到了 **T2 的尾部**。
-
-4.  **淘汰 (变成 Ghost)**：
-    - 缓存满了，需要腾位置。
-    - "A" 被踢出内存。但因为它是“常客”，系统把它记在了 **B2** 名单上。
-    - _状态：A 不在内存中，Value 没了，但 Key 在 B2 里。_
-
-5.  **召回 (Ghost Hit)**：
-    - 突然，用户又想访问 "A" 了！
-    - 系统查表，发现 "A" 在 **B2** 里。
-    - 系统判定：**“LFU 空间太小了，我不该淘汰 A 的！”**
-    - **调整**：把 T1 的地盘割让一点给 T2。
-    - **加载**：从数据库重新读取 "A"，再次放入 **T2** 头部。
+- `shared_ptr`：**强引用**，保证沿 `next` 方向可达的节点存活。
+- `weak_ptr`：**不增加引用计数**，用于 `prev`，避免 **`next` / `prev` 若均为 `shared_ptr` 时形成环**（A↔B），导致引用计数不归零、**节点无法释放**。
 
 ---
 
-### 5. 对比：B1 和 B2 的区别
+## 6. ARC 原理与代码映射
 
-这通常是容易混淆的地方：
+### 6.1 概念：四个列表与参数 \(p\)
 
-| 特性         | B1 (Recent Ghost)                      | B2 (Frequent Ghost)                  |
-| :----------- | :------------------------------------- | :----------------------------------- |
-| **来源**     | 从 **T1** (只访问过1次) 淘汰下来的     | 从 **T2** (访问过>=2次) 淘汰下来的   |
-| **含义**     | "这数据我刚见过一次就删了，结果又来了" | "这数据以前很热，我删了，结果又来了" |
-| **潜台词**   | **T1 (最近访问区) 太小了！**           | **T2 (频繁访问区) 太小了！**         |
-| **对策**     | **增大** $p$ (扩大 T1)                 | **减小** $p$ (扩大 T2)               |
-| **对应算法** | 类似增加 LRU 的权重                    | 类似增加 LFU 的权重                  |
+总容量记为 \(c\)（代码中 `ArcCache::c_`）。
 
-### 总结
+| 列表   | 含义（概念）                                                                                              |
+| ------ | --------------------------------------------------------------------------------------------------------- |
+| **T1** | 近期真实项：偏向「新出现/最近访问」的数据，带 **Value**。                                                 |
+| **B1** | T1 侧 **幽灵**：仅存于链表中用于元信息；**淘汰进 B1 时 `Value` 被置为 `Value{}`**（见 `moveT1LRUtoB1`）。 |
+| **T2** | 频繁真实项：命中 T1/T2 后会 **迁至 T2 头部**（与「至少多次访问」的直观一致）。                            |
+| **B2** | T2 侧幽灵，同上，Value 清空。                                                                             |
 
-- **T2** 是**存钱罐**：装着辛辛苦苦攒下来的“真金白银”（高频热点数据）。
-- **B2** 是**记账本**：记录着那些“曾经拥有但被迫花掉”的钱。如果你发现你经常需要用到记账本里的钱（命中 B2），说明你的存钱罐（T2）太小了，下次得买个大点的存钱罐。
+**\(p\)**：代码中 **`double p_`**，表示 **T1 的目标规模**（与经典 ARC 文献中 partition 含义一致）；`performReplace` 在需腾位时根据 **`t1_.size()` 与 `p_`** 等条件选择从 T1 还是 T2 尾部淘汰并转入对应 Ghost 列表。
 
-性能测试涵盖热点保护、抗扫描、负载自适应。
+**Ghost 命中**：仅在 **`put`** 路径对已在 B1/B2 的 Key 更新时处理；`get` **不**返回 Ghost 中的项（`get` 仅对 `InT1`/`InT2` 命中并升迁到 T2）。B1/B2 命中时会按 **`|B1|` 与 `|B2|`** 的比例调整 **`p_`**（见 `ArcCache::put` 中 `delta` 计算）。
 
----
+### 6.2 实现结构（与代码一致）
 
-**编译运行：**
+当前实现为 **单一类** `ArcCache`（`include/policy/ArcCache.h`），内部为：
 
-```bash
-cd build
-cmake ..
-make
-./PerformanceTest
+- 四个 `std::list<Node>`
+- `std::unordered_map<Key, MapEntry>`：`MapEntry` 保存 **链表迭代器 + `Location`（InT1/InT2/InB1/InB2）**
+- 互斥量 `mutex_` 保护 `put`/`get`/`purge`
+
+这与「拆分为 `ArcLruPart` / `ArcLfuPart` 两个类」的**早期构思**不同；以 **`ArcCache.h` 为准**。
+
+### 6.3 ARC 逻辑结构（Mermaid）
+
+```mermaid
+flowchart TB
+    subgraph L1["L1：Recency"]
+        T1[T1 真实]
+        B1[B1 幽灵]
+    end
+    subgraph L2["L2：Frequency"]
+        T2[T2 真实]
+        B2[B2 幽灵]
+    end
+
+    New[新 Key / Miss 后插入] --> T1
+    HitT1T2[T1/T2 命中 Get 或 Put] --> T2
+    B1 -->|Put 命中 Ghost| AdjP1[增大 p_]
+    B2 -->|Put 命中 Ghost| AdjP2[减小 p_]
+    AdjP1 --> Rep[performReplace\n从 T1 或 T2 尾淘汰]
+    AdjP2 --> Rep
+    Rep --> T2
 ```
 
 ---
 
-## BMCacheSystem 性能测试报告
+## 7. 其他策略概要
 
-### 1. 测试环境与目的
-
-本报告旨在评估 BMCacheSystem 中三种核心缓存策略（LRU、LFU、ARC）在不同业务场景下的性能表现（命中率）。测试模拟了三种典型的后端数据访问模式。
-
-- **测试环境**: [你的操作系统/CPU]
-- **编译器**: GCC/Clang (C++11 Standard)
-
-### 2. 测试场景详细分析
-
-#### 场景一：热点数据访问 (Hot Data Access)
-
-模拟符合“二八定律”的互联网应用场景，少量热点数据承载了大部分流量。
-
-- **配置**: 容量 20，操作 50w 次。
-- **模式**: 70% 的请求集中在 20 个热点 Key，30% 的请求分散在 5000 个冷数据 Key。
-- **结果分析**:
-  - **LRU (命中率 ~49%)**: 表现最差。因为 30% 的冷数据流不断涌入，导致 LRU 频繁淘汰还在使用的热点数据（缓存污染）。
-  - **LFU (命中率 ~66%)**: 表现最佳。LFU 牢牢记住了热点数据的频率，冷数据因为频率低，进来很快就被淘汰，无法撼动热点数据的位置。
-  - **ARC (命中率 ~65%)**: 表现接近 LFU。ARC 自动检测到频率模式，增大了 T2 (LFU) 的权重，从而保护了热点数据。
-
-#### 场景二：循环扫描 (Loop Scanning)
-
-模拟数据库全表扫描或批处理任务。
-
-- **配置**: 容量 50，数据量 500。
-- **模式**: 60% 顺序扫描，30% 随机。
-- **结果分析**:
-  - **LRU (命中率 ~4%)**: 发生“缓存抖动 (Thrashing)”。因为循环长度 (500) 远大于缓存容量 (50)，LRU 总是刚把数据存下，下一轮扫描还没到就被淘汰了，导致命中率极低。
-  - **LFU (命中率 ~8%)**: 稍好于 LRU，但也不理想。
-  - **ARC (命中率 ~9%)**: 表现相对最好。ARC 利用 Ghost List (B1) 捕捉到了最近淘汰的数据又被访问的迹象，尝试调整策略，虽然物理容量限制了上限，但比纯 LRU 更具韧性。
-
-#### 场景三：工作负载剧烈变化 (Workload Shift)
-
-模拟现实中不稳定的流量特征。
-
-- **配置**: 容量 30。
-- **模式**: 分为 5 个阶段（热点 -> 随机 -> 顺序 -> 局部性 -> 混合）。
-- **结果分析**:
-  - **LRU (命中率 ~55%)**: 在顺序和局部性阶段表现较好，适应变化快，但缺乏长期记忆。
-  - **LFU (命中率 ~40%)**: 表现最差。LFU 的致命弱点是“适应慢”。前一阶段积攒的高频数据在下一阶段变成了垃圾（旧热点），但因为频率计数高，迟迟不肯退位，阻塞了新数据的进入。
-  - **ARC (命中率 ~59%)**: **综合冠军**。ARC 既有 LRU 的快速适应能力（通过 T1），又有 LFU 的长期记忆（通过 T2）。面对变化，它能动态调整 $p$ 参数，始终保持在最优状态。
-
-### 3. 结论
-
-| 策略    | 适用场景         | 优点                                     | 缺点                           |
-| :------ | :--------------- | :--------------------------------------- | :----------------------------- |
-| **LRU** | 新闻流、社交动态 | 实现简单，适应突发流量                   | 抗扫描能力弱，容易被冷数据污染 |
-| **LFU** | 字典表、配置项   | 保护热点数据能力强                       | 适应变化慢，存在“旧热点”问题   |
-| **ARC** | **通用复杂场景** | **兼具 LRU 和 LFU 优点，抗扫描，自适应** | 实现极其复杂，内存开销略大     |
-
-**总结**：BMCacheSystem 成功实现了 ARC 算法，在混合场景下表现出了显著优于单一策略的鲁棒性，达到了设计预期。
+- **LRU-K**（`LruKCache.h`）：未达 K 次访问前进入 **历史区**，达到 K 次后进入热区；功能测试中构造参数见 `main.cpp`（如 `LruKCache<std::string,int>(2,2,5)`；压测中整数 Key 场景使用更大 `history` 容量）。
+- **LFU**（`LfuCache.h`）：按频次组织；带 **老化**逻辑（测试中通过拉高平均访问次数触发 `checkAging` 相关路径）。
+- **分片**（`ShardedCache.h`）：`num_shards <= 0` 时使用 `std::thread::hardware_concurrency()`，若为 0 则回退 **4** 片。
 
 ---
 
-#### 项目完成
+## 8. 性能测试套件
 
-1.  **架构**：策略模式 + 分片容器。
-2.  **代码**：手写双向链表、智能指针管理、变参模板。
-3.  **功能**：LRU, LRU-K, LFU (Aging), ARC, HashSharding。
-4.  **测试**：单元测试 + 场景化性能压测。
+### 8.1 策略与输出
+
+- 固定 **4** 种策略：**LRU、LRU-K、LFU、ARC**（`NUM_POLICIES = 4`，`POLICY_NAMES`）。
+- `printResults` 打印：**命中率%、未命中率%、(命中数/GET 总数)**，以及整段计时 **`elapsed_ms`**（毫秒）。
+- **GET 统计**：仅在对操作序列执行 **`get`** 时递增 `get_ops`；**命中**时递增 `hits`。`put` 不计入命中率分母。
+
+### 8.2 场景定义（与源码常量一致）
+
+| 场景       | 函数                    | 容量 | 操作数  | 随机种子                            | 说明                                                                                                                                                                                                                           |
+| ---------- | ----------------------- | ---- | ------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1 热点     | `runHotDataAccess`      | 20   | 500 000 | 默认 `12345, 54321, 99999` 聚合平均 | Key：`70%` 落在 **20** 个热点，`30%` 落在 **5000** 个冷 Key；每条操作 **`30%` 概率 put**，否则 get。预热：对每个策略先 `put` Key `0..HOT_KEYS-1`。LRU-K：`k=2`，history **200**。                                              |
+| 2 循环扫描 | `runLoopPattern`        | 50   | 200 000 | 同上                                | 环长 **500**；`mode = op % 100`：**60%** 顺序前进、`30%` 环内随机、**10%** 环外 Key；**20%** put。预热：`put` Key `0 .. LOOP_SIZE/5 - 1`。LRU-K history **300**。                                                              |
+| 3 负载迁移 | `runWorkloadShift`      | 30   | 80 000  | 同上                                | 五阶段，`PHASE_LENGTH = operations/5`；各阶段 put 概率与 Key 分布不同（顺序/随机/局部性混合）。预热：`put` Key `0..29`。LRU-K history **150**。                                                                                |
+| 4 分片并发 | `runShardedConcurrency` | 20   | 200 000 | **固定 `12345`**                    | **4 分片**、**8 线程**；操作序列与场景1相同的 `genHotDataOps`；四路 `ShardedCache` 在同一组 `get_ops`/`hits` 上累加（每线程一段连续子区间）。额外打印吞吐估算：`200000 * 4 / (elapsed_s)` 作为 **四策略合计 ops/s** 的参考值。 |
+
+**`--quick`**：`multi_seed = false`，每个场景 **只跑第一个种子**；**不**改变单场景内的操作数与容量。
+
+**多种子聚合**：`aggregateResults` 对 `hits`、`get_ops` **求和**，`elapsed_ms` 取 **算术平均**（用于展示“多次重复的大致耗时”，非严格统计意义上的置信区间）。
+
+---
+
+## 9. 典型结果与结论
+
+下列为 **定性示例**，用于理解策略差异；**绝对命中率随 CPU、编译优化级别（Debug/Release）、编译器版本变化**，请以本机 `./PerformanceTest` 输出为准。
+
+### 9.1 场景一：热点数据访问
+
+- **LRU**：大量冷请求易造成 **缓存污染**，热点易被挤出；命中率通常偏低。
+- **LFU**：频次累积有利于 **锚定热点**；命中率通常较高。
+- **ARC**：自适应增大「频繁侧」权重后，表现常 **接近 LFU**。
+
+### 9.2 场景二：循环扫描
+
+- 工作集远大于容量时，顺序扫描易导致 **抖动**；LRU 命中率通常很差。
+- LFU / ARC 仍受物理容量限制，但 ARC 借助 Ghost 反馈可在一定程度上缓解 pure LRU 的劣势。
+
+### 9.3 场景三：工作负载剧烈变化
+
+- **LFU** 可能残留 **陈旧高频** Key，对新局部性适应慢。
+- **ARC** 同时保留「新近」（T1）与「高频」（T2）通路，常在该场景 **综合表现较好**。
+
+### 9.4 策略选型简表
+
+| 策略  | 适用倾向                 | 优点           | 代价               |
+| ----- | ------------------------ | -------------- | ------------------ |
+| LRU   | 最近性明显、实现简单     | 低延迟、易理解 | 抗扫描弱           |
+| LRU-K | 需要过滤偶然访问         | 减轻单次噪声   | 参数多、内存多历史 |
+| LFU   | 稳定热点                 | 保护热点强     | 老化与参数敏感     |
+| ARC   | 混合、对抗扫描与模式切换 | 自适应         | 实现与元数据开销大 |
+
+---
+
+## 10. 仓库结构
+
+```text
+BMCacheSystem/
+├── CMakeLists.txt
+├── README.md
+├── docs/                    # 补充文档（如调试说明、项目文档）
+├── include/
+│   ├── CachePolicy.h        # 策略抽象基类
+│   ├── container/
+│   │   └── ShardedCache.h   # 分片容器
+│   └── policy/
+│       ├── LruCache.h
+│       ├── LruKCache.h
+│       ├── LfuCache.h
+│       ├── HashLfuCache.h   # （扩展/备用实现，入口测试未直接使用）
+│       └── ArcCache.h
+└── src/
+    ├── main.cpp             # → BMCacheSystem
+    └── test_performance.cpp # → PerformanceTest
+```
+
+更多调试与内部说明可参考 `docs/` 目录中的 Markdown。
